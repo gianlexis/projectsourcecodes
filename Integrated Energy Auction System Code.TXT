@@ -1,0 +1,760 @@
+
+
+
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <PZEM004Tv30.h>
+#include "time.h"
+
+// Provide the token generation process info.
+#include "addons/TokenHelper.h"
+// Provide the RTDB payload printing info and other helper functions.
+#include "addons/RTDBHelper.h"
+
+// ==== LCD SETUP ====
+#define I2C_ADDR 0x27  // I2C address for LCD (try 0x3F if not working)
+#define LCD_COLS 16
+#define LCD_ROWS 2
+LiquidCrystal_I2C lcd(I2C_ADDR, LCD_COLS, LCD_ROWS);
+
+// ==== Relay Pins ====
+#define RELAY_1 26
+#define RELAY_2 14  //14
+#define RELAY_3 27  //27
+#define RELAY_4 12
+#define INV_SW 25
+
+// ==== Buzzer Pin ====
+#define BUZZER_PIN 15
+
+// ==== PZEM Configuration ====
+#define NUM_HOUSEHOLDS 4
+#define PZEM1_RX 33
+#define PZEM1_TX 32
+#define PZEM2_RX 18  //18
+#define PZEM2_TX 19  //19
+#define PZEM3_RX 5   //5
+#define PZEM3_TX 23  //23
+
+// Global objects
+HardwareSerial ts1(1);
+HardwareSerial ts2(2);
+HardwareSerial ts3(0);
+
+// PZEM instances using HardwareSerial
+PZEM004Tv30 pzem1(ts1, PZEM1_RX, PZEM1_TX);  // RX,TX for Household 1
+PZEM004Tv30 pzem2(ts2, PZEM2_RX, PZEM2_TX);  // RX,TX for Household 2
+PZEM004Tv30 pzem3(ts3, PZEM3_RX, PZEM3_TX);  // RX,TX for Household 3
+
+PZEM004Tv30* pzems[3] = { &pzem1, &pzem2, &pzem3 };
+
+// Firebase Configuration
+#define USER_EMAIL "travabot@gmail.com"
+#define USER_PASSWORD "1122334455"
+#define API_KEY "AIzaSyAmwqWWlPYceSdtJScVIIuZP0Rb71hM"
+#define DATABASE_URL "https://project-iot-532262-default-rtdb.firebaseio.com/"
+
+// WiFi Configuration
+const char* ssid = "ENERGY AUCTION";  // Change this
+const char* password = "1122334455";  // Change this
+const char* ntpServer = "pool.ntp.org";
+const long gmtOffset_sec = 0;
+const int daylightOffset_sec = 3600;
+
+// Battery Configuration
+#define BATTERY_PERCENTAGE 100  // Fixed battery percentage
+#define BATTERY_CAPACITY 1.2    // 1.2 kWh battery capacity // 2,200mA per batteery// 122wH 1.2kwh(1:10)
+
+// Firebase objects
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+String uid;
+String databasePath = "/uniib_elect/energytrading";
+
+// Household data structure
+struct HouseholdData {
+  bool status;                   // on/off
+  float power;                   // in Watts
+  float energy;                  // in kWh
+  float voltage;                 // in Volts
+  float current;                 // in Amps
+  float allocatedEnergy;         // Energy allocated from auction
+  unsigned long allocatedUntil;  // Time until energy expires
+  bool isActive;                 // If currently allocated energy
+  unsigned long lastPZEMRead;    // Last time PZEM was read
+};
+
+HouseholdData households[4] = {
+  { false, 0, 0, 0.0, 0, 0, 0, false, 0 },   // Household 1
+  { false, 0, 0, 0.0, 0, 0, 0, false, 0 },   // Household 2
+  { false, 0, 0, 0.0, 0, 0, 0, false, 0 },   // Household 3
+  { false, 0, 0, 230.0, 0, 0, 0, false, 0 }  // Household 4 (simulated)
+};
+
+// Timing variables
+unsigned long lastUpdateTime = 0;
+unsigned long lastLogTime = 0;
+const unsigned long updateInterval = 5000;  // Update Firebase every 5 seconds
+const unsigned long logInterval = 15000;    // Log data every 15 seconds
+unsigned long lastLCDUpdate = 0;
+const unsigned long LCDInterval = 2000;       // Update LCD every 2 seconds
+const unsigned long PZEMReadInterval = 2000;  // Read PZEM every 2 seconds
+
+// Current display mode
+int displayMode = 0;              // 0: Household status, 1-4: Individual household readings
+int currentHouseholdDisplay = 0;  // Which household to display (0-3)
+
+// Function prototypes
+void setupWiFi();
+void connectFirebase();
+void updateFirebase();
+void updateLCD();
+void checkCommands();
+void updateSensorData();
+void readPZEMData();
+void beepBuzzer(int duration);
+void updateHouseholdStatus();
+void formatTime(char* buffer, size_t bufferSize);
+void logData();
+
+void setup() {
+  Serial.begin(115200);
+
+  // Initialize I2C and LCD
+  Wire.begin();
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+
+  // Initialize LCD with welcome message
+  lcd.setCursor(0, 0);
+  lcd.print(" ENERGY AUCTION ");
+  lcd.setCursor(0, 1);
+  lcd.print("     SYSTEM     ");
+  delay(2000);
+
+  // Initialize PZEM serial ports
+  Serial.println("Initializing PZEM modules...");
+  ts1.begin(9600, SERIAL_8N1, PZEM1_RX, PZEM1_TX);
+  ts2.begin(9600, SERIAL_8N1, PZEM2_RX, PZEM2_TX);
+  ts3.begin(9600, SERIAL_8N1, PZEM3_RX, PZEM3_TX);
+
+  delay(1000);
+  Serial.println("PZEM modules initialized");
+
+  // Initialize relay pins
+  pinMode(RELAY_1, OUTPUT);
+  pinMode(RELAY_2, OUTPUT);
+  pinMode(RELAY_3, OUTPUT);
+  pinMode(RELAY_4, OUTPUT);
+  pinMode(INV_SW, OUTPUT);
+
+  // Initialize all relays to OFF
+  digitalWrite(RELAY_1, LOW);  // Assuming LOW is OFF
+  digitalWrite(RELAY_2, LOW);
+  digitalWrite(RELAY_3, LOW);
+  digitalWrite(RELAY_4, LOW);
+  digitalWrite(INV_SW, LOW);
+
+  // Initialize buzzer
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // Test sequence
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("SYSTEM TEST");
+  lcd.setCursor(0, 1);
+  lcd.print("PLEASE WAIT...");
+
+  digitalWrite(INV_SW, HIGH);
+  delay(1000);
+  digitalWrite(RELAY_1, HIGH);
+  delay(1000);
+  digitalWrite(RELAY_2, HIGH);
+  delay(1000);
+  digitalWrite(RELAY_3, HIGH);
+  delay(1000);
+  digitalWrite(RELAY_4, HIGH);
+  delay(1000);
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(500);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // All to OFF
+  digitalWrite(RELAY_1, LOW);
+  digitalWrite(RELAY_2, LOW);
+  digitalWrite(RELAY_3, LOW);
+  digitalWrite(RELAY_4, LOW);
+  // digitalWrite(INV_SW, LOW);
+
+  // Initialize time
+  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+
+  // Connect to WiFi
+  setupWiFi();
+
+  // Connect to Firebase
+  connectFirebase();
+
+  // Initial beep
+  beepBuzzer(100);
+  delay(50);
+  beepBuzzer(100);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("SYSTEM READY!");
+  delay(1000);
+}
+
+void loop() {
+  unsigned long currentMillis = millis();
+
+  // Read PZEM data every 2 seconds
+  static unsigned long lastPZEMCheck = 0;
+  if (currentMillis - lastPZEMCheck >= PZEMReadInterval) {
+    readPZEMData();
+    lastPZEMCheck = currentMillis;
+  }
+
+  // Update sensor data (including PZEM readings)
+  updateSensorData();
+
+  // Check Firebase commands every 2 seconds
+  static unsigned long lastCommandCheck = 0;
+  if (currentMillis - lastCommandCheck >= 2000) {
+    checkCommands();
+    lastCommandCheck = currentMillis;
+  }
+
+  // Update Firebase every 5 seconds
+  if (currentMillis - lastUpdateTime >= updateInterval) {
+    updateFirebase();
+    lastUpdateTime = currentMillis;
+  }
+
+  // Log data to Serial every 15 seconds
+  if (currentMillis - lastLogTime >= logInterval) {
+    logData();
+    lastLogTime = currentMillis;
+  }
+
+  // Update LCD every 2 seconds
+  if (currentMillis - lastLCDUpdate >= LCDInterval) {
+    updateLCD();
+    lastLCDUpdate = currentMillis;
+
+    // Rotate display mode every 6 seconds (3 households * 2 seconds each)
+    static unsigned long lastModeChange = 0;
+    if (currentMillis - lastModeChange >= 6000) {
+      displayMode = (displayMode + 1) % 5;  // 0: status, 1-4: household readings
+      currentHouseholdDisplay = 0;
+      lastModeChange = currentMillis;
+    }
+  }
+
+  // Update household status (check if allocated energy expired)
+  updateHouseholdStatus();
+
+  delay(100);  // Small delay to prevent watchdog timer issues
+}
+
+void readPZEMData() {
+  for (int i = 0; i < 3; i++) {  // Only read PZEM for households 1-3
+    if (pzems[i] != nullptr) {
+      if (households[i].status) {  // Only read if household is ON
+        float voltage = pzems[i]->voltage();
+        float current = pzems[i]->current();
+        float power = pzems[i]->power();
+        float energy = pzems[i]->energy();
+        delay(200);
+        // Check if readings are valid (not NaN)
+        if (!isnan(voltage) && voltage >= 0) {
+          households[i].voltage = voltage;
+        }
+        if (!isnan(current) && current >= 0) {
+          households[i].current = current;
+        }
+        if (!isnan(power) && power >= 0) {
+          households[i].power = power;
+        }
+        if (!isnan(energy) && energy >= 0) {
+          // Only update energy if it's greater than previous reading
+          if (energy > households[i].energy) {
+            households[i].energy = energy;
+          }
+        }
+
+        households[i].lastPZEMRead = millis();
+      } else {
+        // Household is OFF, set PZEM values to 0
+        if (millis() - households[i].lastPZEMRead > 5000) {
+          // Only zero out after 5 seconds of being OFF to avoid flickering
+          households[i].power = 0;
+          households[i].current = 0;
+        }
+      }
+    }
+  }
+
+  // Household 4 remains simulated with static values
+  if (households[3].status) {
+    households[3].power = 500.0 + random(0, 200);
+    households[3].current = households[3].power / households[3].voltage;
+
+    // Simulate energy accumulation
+    static unsigned long lastEnergyUpdate = 0;
+    unsigned long currentTime = millis();
+    if (lastEnergyUpdate > 0) {
+      float timeDiff = (currentTime - lastEnergyUpdate) / 3600000.0;
+      float energyConsumed = (households[3].power / 1000.0) * timeDiff;
+      households[3].energy += energyConsumed;
+    }
+    lastEnergyUpdate = currentTime;
+  } else {
+    households[3].power = 0;
+    households[3].current = 0;
+  }
+}
+
+void setupWiFi() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("CONNECTING TO");
+  lcd.setCursor(0, 1);
+  lcd.print("WiFi...");
+
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+
+    // Show connection progress on LCD
+    lcd.setCursor(15, 1);
+    if (attempts % 2 == 0) {
+      lcd.print(".");
+    } else {
+      lcd.print(" ");
+    }
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi CONNECTED!");
+    lcd.setCursor(0, 1);
+    lcd.print("IP: ");
+    lcd.print(WiFi.localIP());
+    Serial.println();
+    Serial.print("Connected with IP: ");
+    Serial.println(WiFi.localIP());
+    delay(2000);
+  } else {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi FAILED!");
+    lcd.setCursor(0, 1);
+    lcd.print("CHECK CREDENTIALS");
+    Serial.println("\nWiFi connection failed!");
+    while (1) delay(1000);
+  }
+}
+
+void connectFirebase() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("CONNECTING TO");
+  lcd.setCursor(0, 1);
+  lcd.print("FIREBASE...");
+
+  config.api_key = API_KEY;
+  auth.user.email = USER_EMAIL;
+  auth.user.password = USER_PASSWORD;
+  config.database_url = DATABASE_URL;
+
+  Firebase.reconnectWiFi(true);
+  fbdo.setResponseSize(4096);
+  config.token_status_callback = tokenStatusCallback;
+  config.max_token_generation_retry = 5;
+
+  Firebase.begin(&config, &auth);
+
+  Serial.println("Getting User UID");
+  int attempts = 0;
+  while ((auth.token.uid) == "" && attempts < 10) {
+    Serial.print('.');
+    delay(1000);
+    attempts++;
+
+    // Show connection progress on LCD
+    lcd.setCursor(15, 1);
+    if (attempts % 2 == 0) {
+      lcd.print(".");
+    } else {
+      lcd.print(" ");
+    }
+  }
+
+  if (auth.token.uid != "") {
+    uid = auth.token.uid.c_str();
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("FIREBASE READY!");
+    lcd.setCursor(0, 1);
+    lcd.print("SYSTEM ONLINE");
+
+    Serial.print("User UID: ");
+    Serial.println(uid);
+
+    beepBuzzer(200);
+    delay(1000);
+  } else {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("FIREBASE ERROR!");
+    lcd.setCursor(0, 1);
+    lcd.print("CHECK CONFIG");
+    Serial.println("Failed to get UID");
+    beepBuzzer(1000);
+    delay(3000);
+  }
+}
+
+void updateSensorData() {
+  unsigned long currentTime = millis();
+
+  for (int i = 0; i < 4; i++) {
+    if (households[i].status && households[i].isActive) {
+      // For households 1-3, PZEM data is already updated in readPZEMData()
+      // For household 4, values are simulated
+      // Check if allocated energy has been consumed
+
+      if (households[i].energy >= households[i].allocatedEnergy && households[i].allocatedEnergy > 0) {
+        // Energy limit reached, turn off household
+        households[i].status = false;
+        households[i].isActive = false;
+        households[i].power = 0;
+        households[i].current = 0;
+
+        // Turn off relay based on household number
+        switch (i) {
+          case 0: digitalWrite(RELAY_1, LOW); break;
+          case 1: digitalWrite(RELAY_2, LOW); break;
+          case 2: digitalWrite(RELAY_3, LOW); break;
+          case 3: digitalWrite(RELAY_4, LOW); break;
+        }
+
+        // Notify Firebase
+        String path = databasePath + "/sockets/" + String(i + 1);
+        Firebase.RTDB.setBool(&fbdo, path + "/status", false);
+        Firebase.RTDB.setFloat(&fbdo, path + "/power", 0);
+        Firebase.RTDB.setFloat(&fbdo, path + "/current", 0);
+
+        // Update allocated energy
+        households[i].allocatedEnergy = 0;
+        Firebase.RTDB.setFloat(&fbdo, path + "/allocatedEnergy", 0);
+
+        beepBuzzer(500);  // Long beep for energy limit
+        Serial.print("Household ");
+        Serial.print(i + 1);
+        Serial.println(": Energy limit reached");
+      }
+
+      // Check if time allocation expired
+      if (households[i].allocatedUntil > 0 && currentTime > households[i].allocatedUntil) {
+        households[i].status = false;
+        households[i].isActive = false;
+        households[i].power = 0;
+        households[i].current = 0;
+
+        // Turn off relay based on household number
+        switch (i) {
+          case 0: digitalWrite(RELAY_1, LOW); break;
+          case 1: digitalWrite(RELAY_2, LOW); break;
+          case 2: digitalWrite(RELAY_3, LOW); break;
+          case 3: digitalWrite(RELAY_4, LOW); break;
+        }
+
+        // Notify Firebase
+        String path = databasePath + "/sockets/" + String(i + 1);
+        Firebase.RTDB.setBool(&fbdo, path + "/status", false);
+        Firebase.RTDB.setFloat(&fbdo, path + "/power", 0);
+        Firebase.RTDB.setFloat(&fbdo, path + "/current", 0);
+        beepBuzzer(300);  // Medium beep for time expiry
+        Serial.print("Household ");
+        Serial.print(i + 1);
+        Serial.println(": Time allocation expired");
+      }
+    }
+  }
+}
+
+void updateFirebase() {
+  if (Firebase.ready()) {
+    // Update all households
+    for (int i = 0; i < 4; i++) {
+      String socketPath = databasePath + "/sockets/" + String(i + 1);
+
+      // Update all household parameters
+      Firebase.RTDB.setBool(&fbdo, socketPath + "/status", households[i].status);
+      Firebase.RTDB.setFloat(&fbdo, socketPath + "/power", households[i].power);
+      Firebase.RTDB.setFloat(&fbdo, socketPath + "/energy", households[i].energy);
+      Firebase.RTDB.setFloat(&fbdo, socketPath + "/voltage", households[i].voltage);
+      Firebase.RTDB.setFloat(&fbdo, socketPath + "/current", households[i].current);
+      Firebase.RTDB.setFloat(&fbdo, socketPath + "/allocatedEnergy", households[i].allocatedEnergy);
+      Firebase.RTDB.setInt(&fbdo, socketPath + "/allocatedUntil", households[i].allocatedUntil);
+      Firebase.RTDB.setBool(&fbdo, socketPath + "/isActive", households[i].isActive);
+      Firebase.RTDB.setInt(&fbdo, socketPath + "/lastUpdate", millis());
+    }
+
+    // Update system status
+    String systemPath = databasePath + "/system";
+    Firebase.RTDB.setInt(&fbdo, systemPath + "/esp32LastUpdate", millis());
+
+    // Update battery percentage (fixed value of 100%)
+    Firebase.RTDB.setFloat(&fbdo, systemPath + "/batteryPercent", BATTERY_PERCENTAGE);
+
+    // Calculate total energy used and available
+    float totalEnergyUsed = 0;
+    for (int i = 0; i < 4; i++) {
+      totalEnergyUsed += households[i].energy;
+    }
+    float availableEnergy = BATTERY_CAPACITY - totalEnergyUsed;
+    if (availableEnergy < 0) availableEnergy = 0;
+
+    Firebase.RTDB.setFloat(&fbdo, systemPath + "/availableEnergy", availableEnergy);
+    Firebase.RTDB.setFloat(&fbdo, systemPath + "/totalEnergy", BATTERY_CAPACITY);
+
+    // Calculate total active households
+    int activeHouseholdsCount = 0;
+    for (int i = 0; i < 4; i++) {
+      if (households[i].status) activeHouseholdsCount++;
+    }
+    Firebase.RTDB.setInt(&fbdo, systemPath + "/activeSockets", activeHouseholdsCount);
+
+    Serial.println("Firebase updated successfully");
+  }
+}
+
+void checkCommands() {
+  if (Firebase.ready()) {
+    for (int i = 1; i <= 4; i++) {
+      String commandPath = databasePath + "/commands/" + String(i);
+
+      if (Firebase.RTDB.getJSON(&fbdo, commandPath)) {
+        if (fbdo.dataType() == "json") {
+          FirebaseJson* json = fbdo.to<FirebaseJson*>();
+          FirebaseJsonData result;
+
+          // Check for toggle command
+          if (json->get(result, "command")) {
+            String command = result.to<String>();
+
+            if (command == "toggle") {
+              // Get requested status
+              bool requestedStatus = false;
+              if (json->get(result, "requestedStatus")) {
+                requestedStatus = result.to<bool>();
+              }
+
+              // Toggle the household
+              int householdIndex = i - 1;
+              households[householdIndex].status = requestedStatus;
+
+              // Update relay
+              if (requestedStatus) {
+                switch (householdIndex) {
+                  case 0: digitalWrite(RELAY_1, HIGH); break;
+                  case 1: digitalWrite(RELAY_2, HIGH); break;
+                  case 2: digitalWrite(RELAY_3, HIGH); break;
+                  case 3: digitalWrite(RELAY_4, HIGH); break;
+                }
+                households[householdIndex].isActive = true;
+              } else {
+                switch (householdIndex) {
+                  case 0: digitalWrite(RELAY_1, LOW); break;
+                  case 1: digitalWrite(RELAY_2, LOW); break;
+                  case 2: digitalWrite(RELAY_3, LOW); break;
+                  case 3: digitalWrite(RELAY_4, LOW); break;
+                }
+                households[householdIndex].isActive = false;
+              }
+
+              // Clear the command
+              Firebase.RTDB.deleteNode(&fbdo, commandPath);
+
+              // Beep for command received
+              beepBuzzer(100);
+
+              Serial.print("Household ");
+              Serial.print(i);
+              Serial.print(" toggled to: ");
+              Serial.println(requestedStatus ? "ON" : "OFF");
+            } else if (command == "activate") {
+              // Activation command from auction results
+              int householdIndex = i - 1;
+
+              // Get allocated energy
+              if (json->get(result, "allocatedEnergy")) {
+                households[householdIndex].allocatedEnergy = result.to<float>();
+              }
+
+              // Get duration
+              if (json->get(result, "duration")) {
+                float durationHours = result.to<float>();
+                households[householdIndex].allocatedUntil = millis() + (durationHours * 3600000);
+              }
+
+              // Activate household
+              households[householdIndex].status = true;
+              households[householdIndex].isActive = true;
+
+              // Turn on relay
+              switch (householdIndex) {
+                case 0: digitalWrite(RELAY_1, HIGH); break;
+                case 1: digitalWrite(RELAY_2, HIGH); break;
+                case 2: digitalWrite(RELAY_3, HIGH); break;
+                case 3: digitalWrite(RELAY_4, HIGH); break;
+              }
+
+              // Reset energy counter for this allocation
+              households[householdIndex].energy = 0;
+
+              // Clear the command
+              Firebase.RTDB.deleteNode(&fbdo, commandPath);
+
+              // Beep twice for auction activation
+              beepBuzzer(100);
+              delay(100);
+              beepBuzzer(100);
+
+              Serial.print("Household ");
+              Serial.print(i);
+              Serial.print(" activated with ");
+              Serial.print(households[householdIndex].allocatedEnergy);
+              Serial.println(" kWh");
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+void updateLCD() {
+  lcd.clear();
+
+  if (displayMode == 0) {  // Household status mode
+    lcd.setCursor(0, 0);
+    lcd.print("HOUSE H: ");
+    for (int i = 0; i < 4; i++) {
+      lcd.setCursor(9 + (i * 2), 0);
+      lcd.print(households[i].status ? "O" : "X");
+    }
+
+    lcd.setCursor(0, 1);
+    lcd.print("ACTIVE : ");
+    int activeCount = 0;
+    for (int i = 0; i < 4; i++) {
+      if (households[i].status) activeCount++;
+    }
+    lcd.print(activeCount);
+    lcd.print("/4");
+  } else {  // Individual household readings (displayMode 1-4)
+    int householdIndex = displayMode - 1;
+
+    if (householdIndex >= 0 && householdIndex < 4) {
+      // First line: Household number and basic info
+      lcd.setCursor(0, 0);
+      lcd.print("H");
+      lcd.print(householdIndex + 1);
+      lcd.print(": ");
+
+      if (households[householdIndex].status) {
+        lcd.print("ON  ");
+      } else {
+        lcd.print("OFF ");
+      }
+
+      lcd.print(households[householdIndex].power, 0);
+      lcd.print("W ");
+      lcd.print(households[householdIndex].voltage, 0);
+      lcd.print("V");
+
+      // Second line: Detailed readings
+      lcd.setCursor(0, 1);
+      lcd.print("E:");
+      lcd.print(households[householdIndex].energy, 2);
+      lcd.print("kWh A:");
+      lcd.print(households[householdIndex].current, 1);
+      lcd.print("A");
+
+      // Show battery indicator for allocated energy
+      if (households[householdIndex].allocatedEnergy > 0) {
+        lcd.setCursor(15, 1);
+        lcd.print("*");
+      }
+    }
+  }
+}
+
+void logData() {
+  Serial.println("========== System Data Log ==========");
+  Serial.println("Timestamp: " + String(millis() / 1000) + "s");
+  Serial.println("Battery: " + String(BATTERY_PERCENTAGE) + "%");
+
+  Serial.println("Household Status:");
+  for (int i = 0; i < 4; i++) {
+    Serial.print("  Household ");
+    Serial.print(i + 1);
+    Serial.print(": ");
+    Serial.print(households[i].status ? "ON" : "OFF");
+    Serial.print(" | Power: ");
+    Serial.print(households[i].power);
+    Serial.print("W | Energy: ");
+    Serial.print(households[i].energy, 3);
+    Serial.print("kWh | Voltage: ");
+    Serial.print(households[i].voltage);
+    Serial.print("V | Current: ");
+    Serial.print(households[i].current, 2);
+    Serial.print("A | Allocated: ");
+    Serial.print(households[i].allocatedEnergy);
+    Serial.print("kWh | Active: ");
+    Serial.print(households[i].isActive ? "Yes" : "No");
+    Serial.println();
+  }
+
+  Serial.println("WiFi Status: " + String(WiFi.status() == WL_CONNECTED ? "Connected" : "Disconnected"));
+  Serial.println("RSSI: " + String(WiFi.RSSI()) + " dBm");
+  Serial.println("Firebase: " + String(Firebase.ready() ? "Ready" : "Not Ready"));
+  Serial.println("=====================================");
+}
+
+void beepBuzzer(int duration) {
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(duration);
+  digitalWrite(BUZZER_PIN, LOW);
+}
+
+void updateHouseholdStatus() {
+  // Additional household status checks can be added here
+}
+
+void formatTime(char* buffer, size_t bufferSize) {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) {
+    strcpy(buffer, "Time Error");
+    return;
+  }
+
+  strftime(buffer, bufferSize, "%H:%M:%S", &timeinfo);
+}
+
